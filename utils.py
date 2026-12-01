@@ -456,11 +456,17 @@ def _classify_recharge_product(title: str) -> tuple[str | None, str | None]:
       Exception: 'Wisewell Bubble Ownership + Holiday Set' (a promotional bundle).
     - Machine products identified by regex on lowercased title.
     - Nano Tank: exact match only.
+
+    Recharge renamed every product on 2026-11-18/19 to a hyphenated form,
+    e.g. "Wisewell Nano+ Subscription" -> "Wisewell Nano+ - Subscription" and
+    "Filter Subscription (Model 1)" -> "Wisewell Model 1 - Filter Subscription".
+    Both forms appear in the sheet (old subs keep their old title), so the
+    title is normalised first: hyphens become spaces and whitespace collapses.
     """
     if not title or not str(title).strip():
         return None, None
     t = str(title).strip()
-    tl = t.lower()
+    tl = re.sub(r"\s+", " ", re.sub(r"\s*-\s*", " ", t.lower())).strip()
 
     # Filter products — tracked separately from Machine. Product associates
     # each filter sub with its parent machine so product filtering works
@@ -474,6 +480,14 @@ def _classify_recharge_product(title: str) -> tuple[str | None, str | None]:
             return "Filter", "Bubble"
         if "(flat)" in tl or re.search(r"\bflat\b", tl):
             return "Filter", "Flat"
+        if "sparkle" in tl:
+            return "Filter", "Sparkle"
+        if re.search(r"\bstill\b", tl):
+            return "Filter", "Still"
+        # Nano Tank's filter ("Wisewell Nano - Filter Subscription"). Nano+ is
+        # matched above, so a bare "nano" here can only be Nano Tank.
+        if re.search(r"\bnano\b", tl):
+            return "Filter", "Nano Tank"
         # Plain "Filter Subscription" with no qualifier → Model 1
         if tl == "filter subscription":
             return "Filter", "Model 1"
@@ -506,7 +520,8 @@ def _classify_recharge_product(title: str) -> tuple[str | None, str | None]:
         return "Machine", "Still"
     # Nano Tank:
     #   UAE uses "Wisewell Nano Subscription", USA uses "Wisewell Nano" (no suffix).
-    #   Both are subscription products and map to Nano Tank.
+    #   Both are subscription products and map to Nano Tank. The post-rename
+    #   "Wisewell Nano - Subscription" normalises to the first form.
     if tl in ("wisewell nano subscription", "wisewell nano"):
         return "Machine", "Nano Tank"
 

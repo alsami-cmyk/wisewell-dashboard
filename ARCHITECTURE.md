@@ -123,6 +123,13 @@ Same schema as Offline — Subscriptions.
 | Flat | `wisewell\s*flat\s*subscription` (NOT "ownership", NOT "filter") | Y |
 | Nano Tank | exact: `lower(title) == "wisewell nano subscription"` | AA |
 
+> **Title normalisation (2026-12-01):** before any regex runs, hyphens become spaces
+> and whitespace collapses. Recharge renamed every product on 2026-11-18/19 to a
+> hyphenated form (`Wisewell Nano+ - Subscription`, `Wisewell Model 1 - Filter
+> Subscription`, …), and the USA store has used `Wisewell Nano - Subscription` since
+> Jan-2026. Old and new titles both live in the sheet, so both must classify the same.
+> Filter subs also map to Sparkle, Still and Nano Tank (`Wisewell Nano - Filter Subscription`).
+
 > **Flat note:** The Google Sheet formula historically matched `"flat (subscription|ownership)"`.
 > This was incorrect — sales must never appear as ownership in Recharge. Only match
 > `wisewell\s*flat\s*subscription`.
@@ -350,3 +357,4 @@ Values are in USD. Parsed with `pd.to_datetime(label, format="%b-%y")`.
 | 2026-04-20 | Global = UAE + KSA + USA | USA now included in all global metrics |
 | 2026-04-20 | Cancellation rate denominator = subs only | Returns/owners excluded; rate measures subscription health |
 | 2026-04-20 | Active user seed (ownership) = Aug-2025 Monthly User Base | Recharge has full sub history; only ownership needs a seed |
+| 2026-12-01 | Normalise hyphens in Recharge product titles before classifying | Recharge's Nov-2026 rename ("X - Subscription") hid new Nano+/Flat/Nano subs from every metric |
