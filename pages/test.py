@@ -27,6 +27,9 @@ from utils import (
     load_recharge_full,
 )
 
+# Own module, so a stale cached utils can't break the page (see business_day.py).
+from business_day import business_today
+
 # Imported from its own module so a cached/stale utils cannot break the page;
 # the fallback keeps charts rendering (unstyled) if even that import fails.
 try:
@@ -40,7 +43,7 @@ st.markdown("## 📊 Sales Overview")
 st.caption("Recharge-style layout · independent filters (not linked to sidebar).")
 
 # ── Inline filter bar ─────────────────────────────────────────────────────────
-today_d = date.today()
+today_d = business_today().date()
 
 c1, c2, c3, c4, c5 = st.columns([2.4, 2.4, 1.4, 1.8, 1.4])
 
@@ -301,6 +304,8 @@ with st.expander("🔍 Sales source breakdown (debug)", expanded=False):
     # Recharge machine subs (after DELETED drop, after classification)
     _rc = _dbg_rc()
     _rc_m = _rc[_rc["category"] == "Machine"] if not _rc.empty else _rc
+    if "is_swap_in" in _rc_m.columns:  # swap replacements are not sales
+        _rc_m = _rc_m[~_rc_m["is_swap_in"].fillna(False).astype(bool)]
     _rc_m = _window(_rc_m, "created_at_dt")
     _rc_m = _apply_filters(_rc_m)
 
@@ -316,7 +321,7 @@ with st.expander("🔍 Sales source breakdown (debug)", expanded=False):
                 _src.drop(_src[_src["product"] != prod_filter].index, inplace=True)
 
     _breakdown = pd.DataFrame([
-        ["Recharge (Machine subs, DELETED already filtered)",
+        ["Recharge (Machine subs, DELETED + swap replacements filtered)",
          int(_rc_m["quantity"].sum()) if not _rc_m.empty else 0],
         ["Offline - Subscriptions",
          int(_off_sub["qty"].sum()) if _off_sub is not None and not _off_sub.empty else 0],

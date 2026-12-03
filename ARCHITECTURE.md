@@ -358,3 +358,7 @@ Values are in USD. Parsed with `pd.to_datetime(label, format="%b-%y")`.
 | 2026-04-20 | Cancellation rate denominator = subs only | Returns/owners excluded; rate measures subscription health |
 | 2026-04-20 | Active user seed (ownership) = Aug-2025 Monthly User Base | Recharge has full sub history; only ownership needs a seed |
 | 2026-12-01 | Normalise hyphens in Recharge product titles before classifying | Recharge's Nov-2026 rename ("X - Subscription") hid new Nano+/Flat/Nano subs from every metric |
+| 2026-12-03 | Days are local: Dubai for GCC, US Eastern for USA; "today" from business_day.py, never the server's UTC date | The Zap dates were US Eastern, so a "UAE day" ran 09:00→09:00 Dubai. Exact times now live in `created_at_utc` / `cancelled_at_utc` (Recharge tabs, written by scripts/recharge_sheet_sync.py) |
+| 2026-12-03 | Trailing-7-day KPIs use the last 7 COMPLETE days | Including today's partial day dragged every average down |
+| 2026-12-03 | A swap's replacement sub (same customer, machine sub created within ±3 days of a "Swap" cancellation) is not a sale (`is_swap_in`) | The swap-out was already not churn, so each swap added a phantom sale and net user. Still counts in user base / ARR |
+| 2026-12-03 | Interim USA sales from Shopify (`shopify_<order>_<line>` rows) until the USA Recharge key exists | Zapier gone; Shopify checkouts matched Recharge rows 51/51. No cancellations from Shopify; rows are replaced in place by Recharge rows later |

@@ -32,6 +32,8 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
+from business_day import BUSINESS_TZ, MARKET_TZ, business_today  # noqa: F401  (re-exported)
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 logger = logging.getLogger("wisewell")
 if not logger.handlers:
@@ -47,6 +49,19 @@ SCOPES   = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 # ── Data boundary ──────────────────────────────────────────────────────────────
 LIVE_DATA_START    = pd.Timestamp("2025-09-01")   # Sep-2025 = start of live era
 OWNERSHIP_SEED_DT  = pd.Timestamp("2025-08-01")   # Aug-2025 ending = seed month
+
+# ── Business days ─────────────────────────────────────────────────────────────
+# A "day" is a local calendar day: Dubai time for the GCC (UAE + KSA) and US
+# Eastern for the USA (see business_day.py). Recharge rows carry exact UTC times
+# in created_at_utc / cancelled_at_utc (written by scripts/recharge_sheet_sync.py);
+# load_recharge_full turns those into local days. Rows without them keep the
+# sheet's dd/mm/yyyy date, which the old Zaps wrote on US Eastern time.
+
+# A swap's replacement subscription is created within this many days of the
+# swapped-out sub's cancellation (139 of the 147 matched since Sep-2025 were
+# the same day or the day before).
+SWAP_WINDOW_DAYS = 3
+
 
 # ── Source tabs ────────────────────────────────────────────────────────────────
 # Raw (live) tabs
@@ -724,6 +739,21 @@ def load_recharge_full() -> pd.DataFrame:
     df["created_at_dt"]   = _parse_dates(df[ca_col])  if ca_col  else pd.NaT
     df["cancelled_at_dt"] = _parse_dates(df[can_col]) if can_col else pd.NaT
 
+    # Exact UTC times (where the sync has stamped them) → the market's local
+    # day. Kept at day granularity like the sheet dates, so every existing
+    # date comparison keeps its meaning.
+    for utc_col, dt_col in (("created_at_utc", "created_at_dt"),
+                            ("cancelled_at_utc", "cancelled_at_dt")):
+        if utc_col not in df.columns:
+            continue
+        raw_utc = df[utc_col].where(df[utc_col].notna(), "").astype(str).str.strip()
+        utc = pd.to_datetime(raw_utc.where(raw_utc != "", None), utc=True, errors="coerce")
+        for mkt, tz in MARKET_TZ.items():
+            m = utc.notna() & df["market"].eq(mkt)
+            if m.any():
+                df.loc[m, dt_col] = (utc[m].dt.tz_convert(tz).dt.tz_localize(None)
+                                     .dt.normalize())
+
     # ── Reactivated subs: ACTIVE status wins over a stale cancelled_at ─────
     # Ops sometimes resubscribes a cancelled subscription IN PLACE (e.g. the
     # April-2026 payment-retry correction, 38 subs). Recharge flips status back
@@ -744,7 +774,7 @@ def load_recharge_full() -> pd.DataFrame:
         _stale_cancel = (
             _is_active
             & df["cancelled_at_dt"].notna()
-            & (df["cancelled_at_dt"] <= pd.Timestamp.today().normalize())
+            & (df["cancelled_at_dt"] <= business_today())
         )
         if _stale_cancel.any():
             logger.info(
@@ -806,12 +836,47 @@ def load_recharge_full() -> pd.DataFrame:
     nonchurn_uae_usa = canon.eq(_REASON_UNRESPONSIVE) & df["market"].isin(["UAE", "USA"])
     df["is_true_cancel"] = has_cancelled & ~(nonchurn_all | nonchurn_uae_usa)
 
+    # ── Product swaps: the replacement sub is not a new sale ───────────────
+    # A swap cancels the old machine sub (reason "Swap", already NOT churn)
+    # and creates a new one for the same customer, usually the same day. The
+    # new sub must not count as a sale either, or every swap adds a phantom
+    # sale and a phantom net user. Pair each swapped-out sub with the same
+    # customer's nearest machine sub created within SWAP_WINDOW_DAYS of the
+    # cancellation; that sub is flagged is_swap_in. It still counts in the
+    # user base and ARR — only the sales count drops it.
+    df["is_swap_in"] = False
+    if "customer_id" in df.columns:
+        cust = df["customer_id"].where(df["customer_id"].notna(), "").astype(str).str.strip()
+        mach = (df["category"].eq("Machine") & df["created_at_dt"].notna()
+                & ~cust.isin(["", "nan", "0"]))
+        outs = df[mach & df["cancelled_at_dt"].notna() & df["cancellation_reason"].eq("Swap")]
+        by_cust: dict = {}
+        for idx, mkt, c, cr in zip(df.index[mach], df.loc[mach, "market"],
+                                   cust[mach], df.loc[mach, "created_at_dt"]):
+            by_cust.setdefault((mkt, c), []).append((idx, cr))
+        swap_in: set = set()
+        for idx, mkt, c, xdt in zip(outs.index, outs["market"], cust[outs.index],
+                                    outs["cancelled_at_dt"]):
+            best = None
+            for j, cr in by_cust.get((mkt, c), []):
+                if j == idx or j in swap_in:
+                    continue
+                gap = abs((cr - xdt) / pd.Timedelta(days=1))
+                if gap <= SWAP_WINDOW_DAYS and (best is None or gap < best[0]):
+                    best = (gap, j)
+            if best:
+                swap_in.add(best[1])
+        if swap_in:
+            df.loc[list(swap_in), "is_swap_in"] = True
+            logger.info("load_recharge_full: %d swap replacement subs excluded from sales",
+                        len(swap_in))
+
     keep = [
-        "subscription_id", "customer_email", "status",
+        "subscription_id", "customer_id", "customer_email", "status",
         "product_title", "variant_title", "sku",
         "recurring_price", "quantity",
         "charge_interval_frequency", "created_at_dt", "cancelled_at_dt",
-        "is_true_cancel", "cancellation_reason",
+        "is_true_cancel", "is_swap_in", "cancellation_reason",
         "market", "currency", "category", "product", "arr_local",
     ]
     # Ensure variant_title / sku exist even if a market's tab lacks them
@@ -1551,13 +1616,17 @@ def get_all_machine_sales(
     # would drop every timed row — silently zeroing out same-day sales. So we
     # normalise both the bounds and each source's date to midnight.
     _sd = (start_dt or LIVE_DATA_START).normalize()
-    _ed = (end_dt or pd.Timestamp.today()).normalize()
+    _ed = (end_dt or business_today()).normalize()
 
     # ── Recharge subscriptions (online) ──────────────────────────────────────
+    # A swap's replacement sub (is_swap_in) is not a sale — see load_recharge_full.
     rc = load_recharge_full()
     _rc_day = rc["created_at_dt"].dt.normalize()
+    _swap_in = (rc["is_swap_in"].fillna(False).astype(bool) if "is_swap_in" in rc.columns
+                else pd.Series(False, index=rc.index))
     rc_machine = rc[
         (rc["category"] == "Machine") &
+        ~_swap_in &
         rc["created_at_dt"].notna() &
         (_rc_day >= _sd) &
         (_rc_day <= _ed)
@@ -1718,7 +1787,7 @@ def get_active_subscriptions(
 
     Returns: market, product, qty (int)  — one row per (market, product).
     """
-    as_of = (as_of or pd.Timestamp.today()).normalize()
+    as_of = (as_of or business_today()).normalize()
 
     # ── Pre-Sep-2025: authoritative historical sheet ─────────────────────────
     if as_of < LIVE_DATA_START:
@@ -1784,7 +1853,7 @@ def get_active_ownership(
 
     Returns: market, product, qty (int) — qty can be 0 but not negative.
     """
-    as_of = (as_of or pd.Timestamp.today()).normalize()
+    as_of = (as_of or business_today()).normalize()
 
     # ── Pre-Sep-2025: authoritative historical sheet ─────────────────────────
     if as_of < LIVE_DATA_START:
@@ -1881,7 +1950,7 @@ def compute_cancellation_rate(
         active_at_start (int), days_elapsed (int), days_in_month (int),
         market, product, as_of
     """
-    today       = (as_of or pd.Timestamp.today()).normalize()
+    today       = (as_of or business_today()).normalize()
     month_start = today.replace(day=1)
     prior_end   = month_start - timedelta(days=1)
     days_elapsed  = today.day
@@ -2003,7 +2072,7 @@ def get_monthly_user_base_blended() -> pd.DataFrame:
         frames.append(hist_total[["month_dt", "market", "product", "total"]])
 
     # ── Live (Sep-2025 → today, one row per month-end) ───────────────────────
-    today = pd.Timestamp.today().normalize()
+    today = business_today()
     months_live: list[pd.Timestamp] = []
     m = LIVE_DATA_START
     while m <= today:

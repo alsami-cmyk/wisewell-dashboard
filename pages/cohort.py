@@ -19,6 +19,9 @@ import streamlit as st
 
 from utils import PRODUCT_ORDER, load_recharge_full
 
+# Own module, so a stale cached utils can't break the page (see business_day.py).
+from business_day import business_today
+
 # Imported from its own module so a cached/stale utils cannot break the page;
 # the fallback keeps charts rendering (unstyled) if even that import fails.
 try:
@@ -32,7 +35,7 @@ st.markdown("## 📈 Cohort analysis")
 st.caption("How many of each month's new subscriptions are still active after N months.")
 
 # ── Filter bar ────────────────────────────────────────────────────────────────
-today_d = date.today()
+today_d = business_today().date()
 
 # Build a month/year list spanning from company inception (Jan 2023) up to the
 # current month. User picks from a dropdown in "MMM YYYY" format — no full
@@ -131,7 +134,7 @@ def _cohort_matrix(
     if rc.empty:
         return pd.DataFrame(), pd.Series(dtype=int)
 
-    today_ts = pd.Timestamp.today().normalize()
+    today_ts = business_today()
 
     cohort_months = pd.date_range(start_month_ts, end_month_ts, freq="MS")
     out_rows = []

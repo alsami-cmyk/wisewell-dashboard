@@ -35,6 +35,9 @@ from utils import (
     load_recharge_full,
 )
 
+# Own module, so a stale cached utils can't break the page (see business_day.py).
+from business_day import business_today
+
 # Imported from its own module so a cached/stale utils cannot break the page;
 # the fallback keeps charts rendering (unstyled) if even that import fails.
 try:
@@ -239,7 +242,7 @@ def _spend_markets(start_ts: pd.Timestamp, end_ts: pd.Timestamp,
     for ms, *vals in zip(mkt["month_dt"], *[mkt[c] for c in cols]):
         month_to_spend[ms] = sum(float(v) if pd.notna(v) else 0.0 for v in vals)
 
-    today_norm           = pd.Timestamp.today().normalize()
+    today_norm           = business_today()
     current_month_start  = today_norm.to_period("M").to_timestamp()
     days_elapsed_current = today_norm.day
 
@@ -427,7 +430,7 @@ def _marketing_spend_in(start_ts: pd.Timestamp, end_ts: pd.Timestamp) -> float:
         ms: float(spend) if pd.notna(spend) else 0.0
         for ms, spend in zip(mkt["month_dt"], mkt[col])
     }
-    today_norm           = pd.Timestamp.today().normalize()
+    today_norm           = business_today()
     current_month_start  = today_norm.to_period("M").to_timestamp()
     days_elapsed_current = today_norm.day
 
@@ -459,8 +462,11 @@ def _fmt_delta(delta: float | None) -> str:
 
 
 # ── Headline KPI computations ─────────────────────────────────────────────────
-today_d   = date.today()
+# "Today" is the Dubai calendar day (the server runs on UTC). USA figures use
+# the US Eastern day — see business_day.py.
+today_d   = business_today().date()
 today_ts  = pd.Timestamp(today_d)
+today_usa = business_today("USA")
 mtd_start = pd.Timestamp(today_d.replace(day=1))
 
 # Two prior-period windows, used for different metrics:
@@ -486,10 +492,16 @@ prev_full_end   = mtd_start - pd.Timedelta(days=1)
 prev_start = prev_mtd_start
 prev_end   = prev_mtd_end
 
-# Today / yesterday / trailing-7d windows
+# Today / yesterday windows (per market clock)
 yesterday_ts  = today_ts - pd.Timedelta(days=1)
-t7_start      = today_ts - pd.Timedelta(days=6)
-t7_end        = today_ts
+yesterday_usa = today_usa - pd.Timedelta(days=1)
+
+
+def _t7_window(markets: list[str]) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Last 7 COMPLETE days on the market's clock (today is excluded: a
+    partial day drags every average down)."""
+    end = business_today("USA" if markets == ["USA"] else None) - pd.Timedelta(days=1)
+    return end - pd.Timedelta(days=6), end
 
 # ── KPI Row A: User Base · ARR · Handhal Six-Pack ──────────────────────────
 st.markdown("---")
@@ -873,12 +885,13 @@ def _render_section_metrics(
 
 
 # ─── Sales Today ─────────────────────────────────────────────────────────
-sales_today_all = _new_sales_markets(today_ts, today_ts, ALL_MARKETS)
+# Each market on its own clock (GCC = Dubai day, USA = US Eastern day).
 sales_today_gcc = _new_sales_markets(today_ts, today_ts, GCC_MARKETS)
-sales_today_usa = _new_sales_markets(today_ts, today_ts, USA_MARKETS)
-sales_yest_all  = _new_sales_markets(yesterday_ts, yesterday_ts, ALL_MARKETS)
+sales_today_usa = _new_sales_markets(today_usa, today_usa, USA_MARKETS)
+sales_today_all = sales_today_gcc + sales_today_usa
 sales_yest_gcc  = _new_sales_markets(yesterday_ts, yesterday_ts, GCC_MARKETS)
-sales_yest_usa  = _new_sales_markets(yesterday_ts, yesterday_ts, USA_MARKETS)
+sales_yest_usa  = _new_sales_markets(yesterday_usa, yesterday_usa, USA_MARKETS)
+sales_yest_all  = sales_yest_gcc + sales_yest_usa
 
 _render_section_metrics(
     "Sales Today",
@@ -891,12 +904,12 @@ _render_section_metrics(
 st.write("")  # subtle vertical breathing room
 
 # ─── ARR Added Today ─────────────────────────────────────────────────────
-arr_today_all = _arr_added_markets(today_ts, today_ts, ALL_MARKETS)
 arr_today_gcc = _arr_added_markets(today_ts, today_ts, GCC_MARKETS)
-arr_today_usa = _arr_added_markets(today_ts, today_ts, USA_MARKETS)
-arr_yest_all  = _arr_added_markets(yesterday_ts, yesterday_ts, ALL_MARKETS)
+arr_today_usa = _arr_added_markets(today_usa, today_usa, USA_MARKETS)
+arr_today_all = arr_today_gcc + arr_today_usa
 arr_yest_gcc  = _arr_added_markets(yesterday_ts, yesterday_ts, GCC_MARKETS)
-arr_yest_usa  = _arr_added_markets(yesterday_ts, yesterday_ts, USA_MARKETS)
+arr_yest_usa  = _arr_added_markets(yesterday_usa, yesterday_usa, USA_MARKETS)
+arr_yest_all  = arr_yest_gcc + arr_yest_usa
 
 _render_section_metrics(
     "ARR Added Today",
@@ -948,17 +961,25 @@ st.markdown("### Trailing 7-Day Snapshot")
 
 eL, eR = st.columns([2, 1])
 
+t7_gcc = _t7_window(GCC_MARKETS)
+t7_usa = _t7_window(USA_MARKETS)
+
 with eL:
-    days = list(pd.date_range(t7_start, t7_end, freq="D"))
+    # Union of both markets' windows. They differ only in the hours when it is
+    # already a new day in Dubai but not yet in the US; a day outside a
+    # market's window shows no bar for that market.
+    _gcc_days = list(pd.date_range(*t7_gcc, freq="D"))
+    _usa_days = list(pd.date_range(*t7_usa, freq="D"))
+    days = sorted(set(_gcc_days) | set(_usa_days))
     x_labels   = [d.strftime("%a %d %b") for d in days]
-    gcc_series = [_new_sales_markets(d, d, GCC_MARKETS) for d in days]
-    usa_series = [_new_sales_markets(d, d, USA_MARKETS) for d in days]
+    gcc_series = [_new_sales_markets(d, d, GCC_MARKETS) if d in _gcc_days else None for d in days]
+    usa_series = [_new_sales_markets(d, d, USA_MARKETS) if d in _usa_days else None for d in days]
 
     fig_t7 = go.Figure()
     fig_t7.add_trace(go.Bar(
         x=x_labels, y=gcc_series, name="GCC (UAE + KSA)",
         marker_color="#6366f1",
-        text=[f"{v:,}" for v in gcc_series], textposition="outside",
+        text=[f"{v:,}" if v is not None else "" for v in gcc_series], textposition="outside",
         textfont=dict(color="#94a3b8", size=11),
         cliponaxis=False,
         hovertemplate="%{x}<br>GCC: %{y:,}<extra></extra>",
@@ -966,7 +987,7 @@ with eL:
     fig_t7.add_trace(go.Bar(
         x=x_labels, y=usa_series, name="USA",
         marker_color="#10b981",
-        text=[f"{v:,}" for v in usa_series], textposition="outside",
+        text=[f"{v:,}" if v is not None else "" for v in usa_series], textposition="outside",
         textfont=dict(color="#94a3b8", size=11),
         cliponaxis=False,
         hovertemplate="%{x}<br>USA: %{y:,}<extra></extra>",
@@ -985,12 +1006,12 @@ with eL:
     st.plotly_chart(style_fig(fig_t7), use_container_width=True)
 
 with eR:
-    def _t7_avg_sales(m): return _new_sales_markets(t7_start, t7_end, m) / 7
-    def _t7_avg_churn(m): return _churned_markets(t7_start, t7_end, m) / 7
-    def _t7_avg_net(m):   return (_new_sales_markets(t7_start, t7_end, m) - _churned_markets(t7_start, t7_end, m)) / 7
+    def _t7_avg_sales(m): return _new_sales_markets(*_t7_window(m), m) / 7
+    def _t7_avg_churn(m): return _churned_markets(*_t7_window(m), m) / 7
+    def _t7_avg_net(m):   return (_new_sales_markets(*_t7_window(m), m) - _churned_markets(*_t7_window(m), m)) / 7
     def _t7_cac(m):
-        spend = _spend_markets(t7_start, t7_end, m)
-        paid  = _paid_sales_markets(t7_start, t7_end, m)
+        spend = _spend_markets(*_t7_window(m), m)
+        paid  = _paid_sales_markets(*_t7_window(m), m)
         return spend / paid if paid > 0 else 0.0
 
     cac_gcc = _t7_cac(GCC_MARKETS)
@@ -1005,8 +1026,11 @@ with eR:
     kpi_df = pd.DataFrame(kpi_rows, columns=["Metric", "GCC", "USA"])
     st.markdown(
         "<div style='font-size:11px; color:#94a3b8; letter-spacing:0.05em; "
-        "margin:6px 0 6px 4px;'>LAST 7 DAYS · {start} – {end}</div>".format(
-            start=t7_start.strftime("%d %b"), end=t7_end.strftime("%d %b"),
+        "margin:6px 0 6px 4px;'>LAST 7 COMPLETE DAYS · {start} – {end}{usa}"
+        "<br>GCC on Dubai time · USA on US Eastern · today excluded</div>".format(
+            start=t7_gcc[0].strftime("%d %b"), end=t7_gcc[1].strftime("%d %b"),
+            usa=("" if t7_usa == t7_gcc else
+                 f" (USA {t7_usa[0]:%d %b} – {t7_usa[1]:%d %b})"),
         ),
         unsafe_allow_html=True,
     )

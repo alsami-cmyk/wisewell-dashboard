@@ -20,6 +20,9 @@ from utils import (
     load_recharge_full,
 )
 
+# Own module, so a stale cached utils can't break the page (see business_day.py).
+from business_day import business_today
+
 # Imported from its own module so a cached/stale utils cannot break the page;
 # the fallback keeps charts rendering (unstyled) if even that import fails.
 try:
@@ -33,7 +36,7 @@ st.markdown("## 🔄 Churn analysis")
 st.caption("Machine subscriptions · true cancels only (swaps/conversions excluded).")
 
 # ── Inline filter bar ─────────────────────────────────────────────────────────
-today_d = date.today()
+today_d = business_today().date()
 
 c1, c2, c3, c4, c5 = st.columns([2.4, 2.4, 1.4, 1.8, 1.4])
 
@@ -304,7 +307,7 @@ with mode_col:
 # Clamp buckets to window and compute metric per bucket.
 # For incomplete buckets (clamped at today), project rate to the natural
 # bucket length so the trend remains comparable to prior complete buckets.
-today_ts = pd.Timestamp.today().normalize()
+today_ts = business_today()
 rate_x, rate_y, count_y = [], [], []
 for i, bstart in enumerate(bucket_dates):
     # end of bucket = next bucket start − 1 day, or p_end_ts
