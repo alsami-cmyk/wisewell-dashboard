@@ -1,9 +1,9 @@
 {
-  "date": "2026-12-07",
+  "date": "2026-12-08",
   "machine_customers": 1539,
   "filter_customers": 202,
-  "machine_debt": 1241942,
-  "filter_debt": 172528,
-  "escalate_machine": 908,
-  "escalate_filter": 198
+  "machine_debt": 1242637,
+  "filter_debt": 172858,
+  "escalate_machine": 906,
+  "escalate_filter": 196
 }
