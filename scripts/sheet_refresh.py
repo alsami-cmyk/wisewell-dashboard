@@ -65,9 +65,30 @@ def rc_get(url, retries=3):
                 raise
 
 
+def preflight_recharge():
+    """Verify the Recharge credential before doing ~1,000 windowed requests.
+
+    A revoked key otherwise fails every window silently and the run burns
+    ~3 hours before overwriting the sheet with nothing.
+    """
+    r = requests.get("https://api.rechargeapps.com/store", headers=RC_HEADERS, timeout=30)
+    if r.status_code in (401, 403):
+        raise SystemExit(
+            f"FATAL: Recharge rejected the API key (HTTP {r.status_code}).\n"
+            "       The key has been revoked or rotated. Nothing was written to the sheet.\n"
+            "       Fix: create a new API token in Recharge (Apps > API tokens) with read\n"
+            "       access to Customers, Subscriptions, Orders and Charges, then update the\n"
+            "       GitHub secret RECHARGE_API_KEY and re-run this workflow."
+        )
+    r.raise_for_status()
+    shop = (r.json().get("store") or {}).get("name", "?")
+    print(f"  [preflight] Recharge OK - store: {shop}", flush=True)
+
+
 def fetch_all_error_charges():
     """Fetch all error-status charges from Recharge via daily-window scan."""
     charges, seen_ids = [], set()
+    failed_windows = 0
     start   = date(2024, 4, 1)
     end     = date.today() + timedelta(days=1)
     current = start
@@ -85,12 +106,23 @@ def fetch_all_error_charges():
                 if c["id"] not in seen_ids:
                     seen_ids.add(c["id"])
                     charges.append(c)
-        except Exception:
-            pass
+        except Exception as e:
+            failed_windows += 1
+            if failed_windows <= 5:
+                print(f"  [warn] window {current.isoformat()} failed: {e}", flush=True)
         current = nxt
         done += 1
         if done % 100 == 0:
             print(f"  {done}/{total} days scanned, {len(charges)} charges", flush=True)
+
+    # A handful of flaky windows is normal; a wholesale failure is not. Refuse to
+    # continue rather than rebuild the sheet from a partial or empty fetch.
+    if failed_windows > max(5, total // 20):
+        raise SystemExit(
+            f"FATAL: {failed_windows} of {total} Recharge windows failed. "
+            "Aborting before the sheet is overwritten with incomplete data."
+        )
+    print(f"  {done}/{total} days scanned, {failed_windows} windows failed", flush=True)
     return charges
 
 
@@ -643,9 +675,17 @@ def main():
     print("=== Wisewell Daily Sheet Refresh ===", flush=True)
     today = date.today()
 
+    # 0. Fail fast on a dead credential, before ~1,000 requests and any sheet write
+    preflight_recharge()
+
     # 1. Fetch error charges
     print(f"\n[1/5] Fetching Recharge error charges...", flush=True)
     charges = fetch_all_error_charges()
+    if not charges:
+        raise SystemExit(
+            "FATAL: Recharge returned zero error charges. That has never been true for "
+            "this store, so treat it as a fetch failure. Aborting before the sheet is cleared."
+        )
     print(f"  {len(charges)} charges across {len({(c.get('customer') or {}).get('email','') for c in charges})} customers")
 
     # 2. Success counts (cached)
