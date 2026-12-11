@@ -47,11 +47,17 @@ exists. Keys are kept in Netlify Blobs and never returned by any endpoint.
 
 | GitHub secret | Used as |
 |---|---|
-| `SHOPIFY_TOKEN_USA` / `_UAE` / `_KSA` | Shopify Admin token for that store |
+| `SHOPIFY_CLIENT_ID` + `SHOPIFY_CLIENT_SECRET` | shared Dev Dashboard app (FKApp) on every store it is installed on |
+| `SHOPIFY_CLIENT_ID_<X>` + `SHOPIFY_CLIENT_SECRET_<X>` | a store's own app (wins over the shared one) |
+| `SHOPIFY_TOKEN_USA` / `_UAE` / `_KSA` | fixed Admin token, used when no app works on that store |
 | `SHOPIFY_STORE_<X>` | that store's `*.myshopify.com` domain (USA and UAE have defaults) |
-| `SHOPIFY_CLIENT_ID[_X]` + `SHOPIFY_CLIENT_SECRET[_X]` | Dev Dashboard app (client-credentials grant) |
 | `RECHARGE_API_KEY` | Recharge **UAE** |
 | `RECHARGE_API_KEY_USA` / `_KSA` | Recharge USA / KSA |
+
+Shopify tries the store's own app, then the shared app, then the fixed
+token, and moves on when an app's token exchange fails (e.g. the app is not
+installed on that store). Apps go first because the older fixed tokens
+carry fewer scopes. `shopify_list_stores` shows which one each store uses.
 
 A Netlify env var with the same server-side name (`SHOPIFY_ACCESS_TOKEN_USA`,
 `RECHARGE_API_KEY_UAE`, …) overrides the synced value.

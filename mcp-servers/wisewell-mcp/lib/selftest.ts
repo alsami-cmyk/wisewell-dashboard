@@ -22,14 +22,14 @@ export async function selfTest(): Promise<{ shopify: Record<string, Result>; rec
         if (!shop) return void (out.shopify[k] = { ok: false, auth, error: JSON.stringify(info?.errors ?? info).slice(0, 300) });
         out.shopify[k] = {
           ok: true,
-          auth,
+          auth: await shopify.authSource(k),
           name: shop.name,
           domain: shop.myshopifyDomain,
           currency: shop.currencyCode,
           scopes: (info?.data?.currentAppInstallation?.accessScopes ?? []).map((s: any) => s.handle),
         };
       } catch (e) {
-        out.shopify[k] = { ok: false, auth, error: short(e) };
+        out.shopify[k] = { ok: false, auth: await shopify.authSource(k), error: short(e) };
       }
     }),
   );

@@ -1,12 +1,15 @@
 // Shopify Admin API client for multiple Wisewell stores, ported from the
 // shopify-mcp server.py. Every call names a store key ("usa", "uae", ...).
 //
-// Credentials per store, first match wins (each name is looked up in Netlify
+// Credentials per store, tried in this order (each name is looked up in Netlify
 // env vars, then in the set synced from GitHub secrets):
-//   1. SHOPIFY_ACCESS_TOKEN_<STORE>              permanent shpat_ token
-//   2. SHOPIFY_CLIENT_ID_<STORE> + _SECRET_<STORE>  that store's Dev Dashboard app
-//   3. SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET     shared app on several stores
-// (2) and (3) use the client-credentials grant; tokens are cached until expiry.
+//   1. SHOPIFY_CLIENT_ID_<STORE> + _SECRET_<STORE>  that store's Dev Dashboard app
+//   2. SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET     shared app (e.g. FKApp) on several stores
+//   3. SHOPIFY_ACCESS_TOKEN_<STORE>                  permanent shpat_ token
+// Apps come first because they carry the deliberately chosen read scopes; the
+// older per-store tokens are narrower. If an app's token exchange fails (e.g.
+// the app is not installed on that store) the next option is used. (1) and (2)
+// use the client-credentials grant; tokens are cached until expiry.
 import { parse, Kind } from "graphql";
 import { env } from "./env.ts";
 import { secret, namesWithPrefix } from "./credentials.ts";
@@ -50,49 +53,77 @@ export async function domainFor(store: string): Promise<string> {
   return all[key];
 }
 
-async function credsFor(store: string) {
+type Cred =
+  | { kind: "per-store app" | "shared app"; id: string; secret: string }
+  | { kind: "static token"; token: string };
+
+async function candidates(store: string): Promise<Cred[]> {
   const S = store.toUpperCase();
-  const token = await secret(`SHOPIFY_ACCESS_TOKEN_${S}`);
-  if (token) return { kind: "static token" as const, token };
+  const out: Cred[] = [];
   const id = await secret(`SHOPIFY_CLIENT_ID_${S}`);
   const sec = await secret(`SHOPIFY_CLIENT_SECRET_${S}`);
-  if (id && sec) return { kind: "per-store app" as const, id, secret: sec };
+  if (id && sec) out.push({ kind: "per-store app", id, secret: sec });
   const sid = await secret("SHOPIFY_CLIENT_ID");
   const ssec = await secret("SHOPIFY_CLIENT_SECRET");
-  if (sid && ssec) return { kind: "shared app" as const, id: sid, secret: ssec };
-  return null;
-}
-
-export async function authSource(store: string): Promise<string> {
-  return (await credsFor(store.toLowerCase()))?.kind ?? "none";
+  if (sid && ssec) out.push({ kind: "shared app", id: sid, secret: ssec });
+  const token = await secret(`SHOPIFY_ACCESS_TOKEN_${S}`);
+  if (token) out.push({ kind: "static token", token });
+  return out;
 }
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+const failedExchange = new Map<string, number>(); // "<store>:<client id>" -> retry-after epoch ms
+const lastUsed = new Map<string, string>();
 
-async function tokenFor(store: string): Promise<string> {
+/** Which credential a store uses (or will try first). */
+export async function authSource(store: string): Promise<string> {
   const key = store.toLowerCase();
-  const c = await credsFor(key);
-  if (!c) {
-    throw new Error(
-      `No credentials for store '${key}'. Set SHOPIFY_ACCESS_TOKEN_${key.toUpperCase()} ` +
-        `(or SHOPIFY_CLIENT_ID_${key.toUpperCase()} + SHOPIFY_CLIENT_SECRET_${key.toUpperCase()}) ` +
-        `as a Netlify env var or GitHub secret, then re-run the MCP secrets sync.`,
-    );
-  }
-  if (c.kind === "static token") return c.token;
-  const cached = tokenCache.get(key);
+  const list = await candidates(key);
+  if (!list.length) return "none";
+  return lastUsed.get(key) ?? list.map((c) => c.kind).join(" -> ");
+}
+
+async function exchange(store: string, c: { id: string; secret: string }): Promise<string> {
+  const cacheKey = `${store}:${c.id}`;
+  const cached = tokenCache.get(cacheKey);
   if (cached && cached.expiresAt - 60_000 > Date.now()) return cached.token;
-  const domain = await domainFor(key);
+  if ((failedExchange.get(cacheKey) ?? 0) > Date.now()) throw new Error("token exchange failed recently");
+  const domain = await domainFor(store);
   const r = await fetch(`https://${domain}/admin/oauth/access_token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ grant_type: "client_credentials", client_id: c.id, client_secret: c.secret }),
   });
   const text = await r.text();
-  if (!r.ok) throw upstreamError("Shopify token exchange", r.status, text);
+  if (!r.ok) {
+    failedExchange.set(cacheKey, Date.now() + 10 * 60_000);
+    throw upstreamError("Shopify token exchange", r.status, text);
+  }
   const data = JSON.parse(text);
-  tokenCache.set(key, { token: data.access_token, expiresAt: Date.now() + (Number(data.expires_in) || 86399) * 1000 });
+  tokenCache.set(cacheKey, { token: data.access_token, expiresAt: Date.now() + (Number(data.expires_in) || 86399) * 1000 });
   return data.access_token;
+}
+
+async function tokenFor(store: string): Promise<string> {
+  const key = store.toLowerCase();
+  const list = await candidates(key);
+  if (!list.length) {
+    throw new Error(
+      `No credentials for store '${key}'. Add SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET (app installed on the store) ` +
+        `or SHOPIFY_TOKEN_${key.toUpperCase()} as GitHub secrets and re-run the MCP secrets sync workflow.`,
+    );
+  }
+  const errors: string[] = [];
+  for (const c of list) {
+    try {
+      const token = c.kind === "static token" ? c.token : await exchange(key, c);
+      lastUsed.set(key, c.kind);
+      return token;
+    } catch (e: any) {
+      errors.push(`${c.kind}: ${e?.message ?? e}`);
+    }
+  }
+  throw new Error(`No working credentials for store '${key}'. ${errors.join(" | ")}`);
 }
 
 /** Throws unless every operation in the document is a query (no mutations/subscriptions). */

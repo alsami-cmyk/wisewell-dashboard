@@ -20,6 +20,12 @@ globalThis.fetch = (async (input: any, init: any = {}) => {
     return j({ data: { shop: { name: "Wisewell USA", currencyCode: "USD", myshopifyDomain: "sebastien-566.myshopify.com" }, currentAppInstallation: { accessScopes: [{ handle: "read_orders" }] } } });
   if (url.includes("sebastien-566.myshopify.com/admin/api/") && url.includes("/orders.json"))
     return j({ orders: [{ id: 1 }] }, 200, { link: '<https://sebastien-566.myshopify.com/admin/api/2026-07/orders.json?limit=1&page_info=abc123>; rel="next"' });
+  if (url === "https://sebastien-566.myshopify.com/admin/oauth/access_token")
+    return j({ access_token: "app_token_usa", expires_in: 86399 });
+  if (url === "https://wisewell-uae.myshopify.com/admin/oauth/access_token")
+    return j({ error: "app_not_installed" }, 400);
+  if (url.includes("wisewell-uae.myshopify.com/admin/api/") && url.endsWith("graphql.json"))
+    return j({ data: { shop: { name: "Wisewell AE", currencyCode: "AED" }, currentAppInstallation: { accessScopes: [] } } });
   if (url.startsWith("https://api.rechargeapps.com/store")) return j({ store: { name: "Wisewell UAE", currency: "AED" } });
   if (url.startsWith("https://api.rechargeapps.com/subscriptions")) {
     const u = new URL(url);
@@ -136,5 +142,25 @@ const p1 = await provisionFn(new Request("https://example.test/provision", { met
 assert.equal(p1.status, 401);
 const p2 = await provisionFn(new Request("https://example.test/provision", { method: "POST", headers: { Authorization: "Bearer abc.def.ghi" }, body: "{}" }));
 assert.equal(p2.status, 401);
+
+// --- Credential order: shared app first, static token as fallback ---
+process.env.SHOPIFY_CLIENT_ID = "fkapp_id";
+process.env.SHOPIFY_CLIENT_SECRET = "fkapp_secret";
+process.env.SHOPIFY_ACCESS_TOKEN_UAE = "shpat_test_uae";
+calls.length = 0;
+r = await rpc(shopifyFn, "/shopify/x", "tools/call", { name: "shopify_shop_info", arguments: { store: "usa" } });
+assert.equal(toolText(r).data.shop.currencyCode, "USD");
+assert.match(calls[0].url, /oauth\/access_token$/);
+assert.equal(calls[1].headers["x-shopify-access-token"], "app_token_usa", "app credentials beat the static token");
+calls.length = 0;
+r = await rpc(shopifyFn, "/shopify/x", "tools/call", { name: "shopify_shop_info", arguments: { store: "uae" } });
+assert.equal(toolText(r).data.shop.currencyCode, "AED");
+assert.equal(calls.at(-1)!.headers["x-shopify-access-token"], "shpat_test_uae", "falls back when the app is not installed");
+calls.length = 0;
+await rpc(shopifyFn, "/shopify/x", "tools/call", { name: "shopify_shop_info", arguments: { store: "uae" } });
+assert.equal(calls.length, 1, "a failed exchange is not retried on every call");
+r = await rpc(shopifyFn, "/shopify/x", "tools/call", { name: "shopify_list_stores", arguments: {} });
+assert.equal(toolText(r).stores.usa.auth, "shared app");
+assert.equal(toolText(r).stores.uae.auth, "static token");
 
 console.log("All local tests passed");
