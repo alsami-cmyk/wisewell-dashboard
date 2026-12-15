@@ -2,19 +2,30 @@
 fäm Properties partnership — daily sales tracker.
 
 Runs on GitHub Actions at 01:00 UAE (21:00 UTC). Finds every UAE Shopify order
-that used a fäm discount code (FAM:4 is applied automatically from
-wisewell.ae/pages/fam; FAM4 is the manual fallback), appends new ones to the
-fäm tracking sheet, and refreshes Recurring Price and Status for every row.
+that came through fäm, appends new ones to the fäm tracking sheet, and
+refreshes Recurring Price and Status for every row. The sheet feeds fäm's API
+(wisewell-fam-api.vercel.app/v1/sales), so an order missing here is missing
+for fäm.
+
+An order counts as fäm's if either
+  • it used a fäm discount code (FAM:4 is applied automatically from
+    wisewell.ae/pages/fam; FAM4 is the manual fallback), or
+  • its cart carries the attribute discount=FAM:4, which the fäm landing page
+    sets. Shopify drops the code when an automatic discount that can't be
+    combined wins at checkout (WFND26:2 did this to #AE116098, 29 Nov 2026),
+    so the attribute is the only trace of fäm on those orders.
+
+Set DRY_RUN=1 to print what would change without writing to the sheet.
 
 Sheet columns: Client Name | Email | Order Date | Product Title | Recurring Price | Order ID | Status
 Columns are found by their header name, so they can be reordered and other
 columns can be added without breaking the sync.
 
 Rules
-  • Only orders that used one of fäm's exact codes (FAM_CODES) count. Matching
-    the exact codes, not the "FAM" prefix, keeps any future code that happens
-    to start with FAM (e.g. FAMILY20) out of the sheet and fäm's API. If fäm
-    gets a new code, add it to FAM_CODES.
+  • Only fäm's exact codes (FAM_CODES) count, as a discount code or as the
+    cart attribute. Matching the exact codes, not the "FAM" prefix, keeps any
+    future code that happens to start with FAM (e.g. FAMILY20) out of the sheet
+    and fäm's API. If fäm gets a new code, add it to FAM_CODES.
   • Only the checkout order counts. Recharge renewal orders that carry the same
     code ("Subscription Recurring Order" tag) are skipped.
   • Test orders are skipped (name contains "test" or a @wisewell.com email).
@@ -48,7 +59,12 @@ SHOP_TOKEN  = os.environ["SHOPIFY_TOKEN_UAE"]
 RC_KEY      = os.environ["RECHARGE_API_KEY"]
 CODE_QUERY  = "discount_code:FAM*"         # broad Shopify search; is_countable() keeps exact matches only
 FAM_CODES   = {"FAM:4", "FAM4"}            # the codes on wisewell.ae/pages/fam (button links / typed fallback)
+LINK_ATTR   = "discount"                   # cart attribute the fäm page sets to FAM:4
+FAM_START   = "2026-10-15"                 # before the first fäm order (#AE105891, 27 Oct 2026)
+# Checkout orders since fäm launched; scanned for LINK_ATTR. Dates only: Shopify ignores times here.
+LINK_QUERY  = f"created_at:>={FAM_START} -tag:'Subscription Recurring Order'"
 UAE         = timezone(timedelta(hours=4))
+DRY_RUN     = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 
 RC_HEADERS = {"X-Recharge-Access-Token": RC_KEY, "X-Recharge-Version": "2021-11"}
 
@@ -108,20 +124,38 @@ def format_price_column(creds, idx):
 
 
 # ── Shopify ────────────────────────────────────────────────────────────────────
+ORDER_FIELDS = """
+fragment OrderFields on Order {
+  id name legacyResourceId createdAt cancelledAt email tags discountCodes
+  customAttributes { key value }
+  billingAddress { name } shippingAddress { name }
+  lineItems(first: 20) { edges { node {
+    title variantTitle quantity sellingPlan { name }
+    originalUnitPriceSet { shopMoney { amount } }
+  } } }
+}"""
+
 ORDERS_Q = """
 query($q: String!, $after: String) {
   orders(first: 100, after: $after, query: $q, sortKey: CREATED_AT) {
     pageInfo { hasNextPage endCursor }
-    edges { node {
-      name legacyResourceId createdAt cancelledAt email tags discountCodes
-      billingAddress { name } shippingAddress { name }
-      lineItems(first: 20) { edges { node {
-        title variantTitle quantity sellingPlan { name }
-        originalUnitPriceSet { shopMoney { amount } }
-      } } }
-    } }
+    edges { node { ...OrderFields } }
+  }
+}""" + ORDER_FIELDS
+
+# Light query for the attribute scan: it walks every checkout order since FAM_START.
+SCAN_Q = """
+query($q: String!, $after: String) {
+  orders(first: 250, after: $after, query: $q, sortKey: CREATED_AT) {
+    pageInfo { hasNextPage endCursor }
+    edges { node { id customAttributes { key value } } }
   }
 }"""
+
+NODES_Q = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) { ...OrderFields }
+}""" + ORDER_FIELDS
 
 
 def shopify_gql(query, variables):
@@ -142,18 +176,39 @@ def shopify_gql(query, variables):
         return body["data"]
 
 
-def fetch_fam_orders():
-    orders, after = [], None
+def paged_orders(query, q):
+    after = None
     while True:
-        page = shopify_gql(ORDERS_Q, {"q": CODE_QUERY, "after": after})["orders"]
-        orders += [e["node"] for e in page["edges"]]
+        page = shopify_gql(query, {"q": q, "after": after})["orders"]
+        yield from (e["node"] for e in page["edges"])
         if not page["pageInfo"]["hasNextPage"]:
-            return orders
+            return
         after = page["pageInfo"]["endCursor"]
 
 
+def has_fam_code(o):
+    return any((c or "").strip().upper() in FAM_CODES for c in o["discountCodes"])
+
+
+def has_fam_link(o):
+    return any((a.get("key") or "").strip().lower() == LINK_ATTR
+               and (a.get("value") or "").strip().upper() in FAM_CODES
+               for a in o.get("customAttributes") or [])
+
+
+def fetch_fam_orders():
+    """Orders with a fäm code, plus orders whose cart has the fäm attribute but lost the code."""
+    by_id = {o["id"]: o for o in paged_orders(ORDERS_Q, CODE_QUERY)}
+    linked = [o["id"] for o in paged_orders(SCAN_Q, LINK_QUERY) if has_fam_link(o) and o["id"] not in by_id]
+    for i in range(0, len(linked), 10):     # small batches keep the query under Shopify's cost limit
+        for o in shopify_gql(NODES_Q, {"ids": linked[i:i + 10]})["nodes"]:
+            if o:
+                by_id[o["id"]] = o
+    return list(by_id.values())
+
+
 def is_countable(o):
-    if not any((c or "").strip().upper() in FAM_CODES for c in o["discountCodes"]):
+    if not (has_fam_code(o) or has_fam_link(o)):
         return False
     if any(t.strip().lower() == "subscription recurring order" for t in o["tags"]):
         return False
@@ -260,7 +315,7 @@ def main():
     orders = sorted((o for o in fetch_fam_orders() if is_countable(o)), key=lambda o: o["createdAt"])
     print(f"fäm orders found: {len(orders)} (already in sheet: {sum(o['name'] in existing for o in orders)})", flush=True)
 
-    new_rows, updates = [], []
+    new_rows, updates, added = [], [], []
     for o in orders:
         price, status = order_info(o)
         if o["name"] in existing:
@@ -274,6 +329,19 @@ def main():
             for h, value in fields.items():
                 row[col[h]] = value
             new_rows.append(row)
+            added.append((row, "code" if has_fam_code(o) else "link only, code dropped at checkout"))
+
+    def report(verb):
+        print(f"{verb} {len(new_rows)} new row(s), {len(updates)} cell update(s)", flush=True)
+        for r, via in added:
+            print(f"  + {cell(r, 'Order ID')}  {cell(r, 'Order Date')}  {cell(r, 'Product Title')}  "
+                  f"AED {cell(r, 'Recurring Price')}  [{cell(r, 'Status')}]  via {via}", flush=True)
+        for u in updates:
+            print(f"  ~ {u['range']} -> {u['values'][0][0]}", flush=True)
+
+    if DRY_RUN:
+        report("DRY RUN, sheet not changed: would add")
+        return
 
     if updates:
         sheets_call(creds, "POST", "/values:batchUpdate",
@@ -285,10 +353,7 @@ def main():
     if updates or new_rows:
         format_price_column(creds, col["Recurring Price"])
 
-    print(f"added {len(new_rows)} new row(s), updated {len(updates)} cell(s)", flush=True)
-    for r in new_rows:
-        print(f"  + {cell(r, 'Order ID')}  {cell(r, 'Order Date')}  {cell(r, 'Product Title')}  "
-              f"AED {cell(r, 'Recurring Price')}  [{cell(r, 'Status')}]", flush=True)
+    report("added")
 
 
 if __name__ == "__main__":
