@@ -39,3 +39,9 @@ adnoc-model/
 .DS_Store
 .AppleDouble
 .streamlit/secrets.toml
+
+# Failed-payments state (customer emails, names, debts). Kept in the Actions cache,
+# never in git: this repo is mirrored to a public Vercel site.
+scripts/success_counts.json
+scripts/last_customer_emails.json
+scripts/last_snapshot.json

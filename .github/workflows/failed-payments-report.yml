@@ -8,17 +8,59 @@ on:
   # Allow manual trigger from GitHub Actions UI
   workflow_dispatch:
 
+# The script keeps state between runs in three files:
+#   success_counts.json       email → successful charges (cache of Recharge lookups)
+#   last_customer_emails.json yesterday's customers, to log who was resolved today
+#   last_snapshot.json        yesterday's totals
+# The first two hold customer emails, names and debts, so they must never be
+# committed: the repo is mirrored to a public Vercel site. They live in the
+# Actions cache instead, which only this repo's workflows can read.
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # needed to commit success_counts.json + last_snapshot.json
+      contents: read
+
+    env:
+      STATE_FILES: scripts/success_counts.json scripts/last_customer_emails.json scripts/last_snapshot.json
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4.2.2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 50   # the one-time seed below reads the last committed state from history
+
+      - name: Restore state from the Actions cache
+        id: state
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            scripts/success_counts.json
+            scripts/last_customer_emails.json
+            scripts/last_snapshot.json
+          key: recovery-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: recovery-state-
+
+      # Runs once, when the state moved from git to the cache (Dec 2026), or if the
+      # cache was evicted. Only state committed in the last 3 days is used: an old
+      # customer list would log everyone resolved since then as resolved today.
+      - name: Seed state from the last committed copy (no cache yet)
+        if: steps.state.outputs.cache-matched-key == ''
+        run: |
+          for f in $STATE_FILES; do
+            for c in $(git rev-list --first-parent HEAD); do
+              git cat-file -e "$c:$f" 2>/dev/null || continue
+              age=$(( ($(date +%s) - $(git log -1 --format=%ct "$c")) / 86400 ))
+              if [ "$age" -le 3 ]; then
+                git show "$c:$f" > "$f" && echo "seeded $f from $c ($age day(s) old)"
+              else
+                echo "::warning::No cached state and last committed $f is $age days old; starting $f empty"
+              fi
+              break
+            done
+            [ -f "$f" ] || echo "::warning::No state for $f; the script starts it empty"
+          done
 
       - name: Set up Python
         uses: actions/setup-python@v5.4.0
@@ -34,10 +76,11 @@ jobs:
           GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
         run: python scripts/sheet_refresh.py
 
-      - name: Commit updated cache files
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add scripts/last_snapshot.json scripts/success_counts.json scripts/last_customer_emails.json
-          git diff --cached --quiet || git commit -m "chore: daily sheet refresh $(date -u +%Y-%m-%d) [skip ci]"
-          git push
+      - name: Save state to the Actions cache
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            scripts/success_counts.json
+            scripts/last_customer_emails.json
+            scripts/last_snapshot.json
+          key: recovery-state-${{ github.run_id }}-${{ github.run_attempt }}
