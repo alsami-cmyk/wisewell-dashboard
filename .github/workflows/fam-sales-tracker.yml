@@ -8,6 +8,11 @@ on:
 
   # Allow manual trigger from the GitHub Actions UI
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only print what would change; leave the sheet (and fäm's API) untouched"
+        type: boolean
+        default: false
 
 jobs:
   track:
@@ -30,4 +35,5 @@ jobs:
           SHOPIFY_TOKEN_UAE: ${{ secrets.SHOPIFY_TOKEN_UAE }}
           RECHARGE_API_KEY:  ${{ secrets.RECHARGE_API_KEY }}
           GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+          DRY_RUN:           ${{ inputs.dry_run }}
         run: python scripts/fam_sales_tracker.py
